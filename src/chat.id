@@ -1,0 +1,81 @@
+import express from 'express';
+import { pool } from './db.js';
+import { requireAuth } from './auth.js';
+
+const router = express.Router();
+
+// Получить список чатов текущего пользователя
+router.get('/', requireAuth, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.id, c.title, c.is_group, c.created_at,
+              COALESCE(array_agg(u.username) FILTER (WHERE u.username IS NOT NULL), '{}') AS members
+       FROM chats c
+       JOIN chat_members cm_self ON cm_self.chat_id = c.id AND cm_self.user_id = $1
+       LEFT JOIN chat_members cm_all ON cm_all.chat_id = c.id
+       LEFT JOIN users u ON u.id = cm_all.user_id
+       GROUP BY c.id
+       ORDER BY c.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ chats: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Создать новый чат (личный по username или групповой с массивом usernames)
+router.post('/', requireAuth, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { title = null, isGroup = false, usernames = [] } = req.body;
+    const rawNames = Array.isArray(usernames) ? usernames : [usernames];
+    const cleanNames = rawNames.map((n) => String(n || '').trim()).filter(Boolean);
+
+    if (cleanNames.length === 0) {
+      return res.status(400).json({ error: 'At least one participant username is required' });
+    }
+
+    await client.query('BEGIN');
+
+    const foundUsers = await client.query(
+      'SELECT id, username FROM users WHERE LOWER(username) = ANY($1::text[])',
+      [cleanNames.map((n) => n.toLowerCase())]
+    );
+
+    const memberIds = new Set([req.user.id]);
+    for (const row of foundUsers.rows) {
+      memberIds.add(row.id);
+    }
+
+    if (memberIds.size < 2) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Target user not found' });
+    }
+
+    const chatRes = await client.query(
+      `INSERT INTO chats (title, is_group, created_by)
+       VALUES ($1, $2, $3)
+       RETURNING id, title, is_group, created_at`,
+      [title ? String(title).trim() : null, Boolean(isGroup || memberIds.size > 2), req.user.id]
+    );
+    const chat = chatRes.rows[0];
+
+    for (const userId of memberIds) {
+      await client.query(
+        'INSERT INTO chat_members (chat_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [chat.id, userId]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.status(201).json({ chat });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+export default router;
